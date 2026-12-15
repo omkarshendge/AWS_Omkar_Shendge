@@ -1,0 +1,273 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Local Tourism Guide - AI-Powered Travel Assistant (Serverless Stack).
+  Uses existing TourismPlaces DynamoDB table; provisions S3 media bucket,
+  TourismQueries table, least-privilege IAM role, Python 3.12 Lambda, and HTTP API.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: tourism-guide
+  ExistingPlacesTableName:
+    Type: String
+    Default: TourismPlaces
+    Description: Name of the pre-existing DynamoDB table for tourist places.
+  GeminiModel:
+    Type: String
+    Default: gemini-flash-latest
+
+Resources:
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-media-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireTempUploadsAndAudio
+            Status: Enabled
+            Prefix: uploads/
+            ExpirationInDays: 3
+          - Id: ExpireGeneratedAudio
+            Status: Enabled
+            Prefix: audio/
+            ExpirationInDays: 3
+
+  TourismQueriesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: TourismQueries
+      AttributeDefinitions:
+        - AttributeName: userPhone
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userPhone
+          KeyType: HASH
+        - AttributeName: createdAt
+          KeyType: RANGE
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 5
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+
+  TourismLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "${ProjectName}-lambda-least-privilege"
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-api:*"
+              - Sid: ReadExistingTourismPlaces
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExistingPlacesTableName}"
+              - Sid: ReadWriteTourismQueries
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:Query
+                Resource: !GetAtt TourismQueriesTable.Arn
+              - Sid: MediaBucketAccess
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub "${MediaBucket.Arn}/*"
+              - Sid: RekognitionDetectLabels
+                Effect: Allow
+                Action:
+                  - rekognition:DetectLabels
+                Resource: "*"
+              - Sid: PollySynthesizeSpeech
+                Effect: Allow
+                Action:
+                  - polly:SynthesizeSpeech
+                Resource: "*"
+              - Sid: ReadSsmParameters
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tourism-guide/*"
+
+  TourismLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-api"
+      RetentionInDays: 7
+
+  TourismApiFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: TourismLogGroup
+    Properties:
+      FunctionName: !Sub "${ProjectName}-api"
+      Runtime: python3.12
+      Handler: src.handler.lambda_handler
+      Role: !GetAtt TourismLambdaRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          TOURISM_PLACES_TABLE: !Ref ExistingPlacesTableName
+          TOURISM_QUERIES_TABLE: !Ref TourismQueriesTable
+          MEDIA_BUCKET_NAME: !Ref MediaBucket
+          SSM_GEMINI_API_KEY_PARAM: /tourism-guide/gemini-api-key
+          SSM_WEBHOOK_SECRET_PARAM: /tourism-guide/webhook-secret
+          SSM_WHATSAPP_TOKEN_PARAM: /tourism-guide/whatsapp-access-token
+          SSM_WHATSAPP_PHONE_ID_PARAM: /tourism-guide/whatsapp-phone-id
+          SSM_TELEGRAM_TOKEN_PARAM: /tourism-guide/telegram-bot-token
+          GEMINI_MODEL: !Ref GeminiModel
+      Code:
+        ZipFile: |
+          def lambda_handler(event, context):
+              return {"statusCode": 503, "body": "Bootstrap placeholder - run package_and_deploy.ps1"}
+
+  TourismHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${ProjectName}-http-api"
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - x-webhook-secret
+
+  TourismApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref TourismHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt TourismApiFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  HealthRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TourismHttpApi
+      RouteKey: "GET /v1/health"
+      Target: !Sub "integrations/${TourismApiIntegration}"
+
+  ListPlacesRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TourismHttpApi
+      RouteKey: "GET /v1/places"
+      Target: !Sub "integrations/${TourismApiIntegration}"
+
+  GetPlaceRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TourismHttpApi
+      RouteKey: "GET /v1/places/{placeId}"
+      Target: !Sub "integrations/${TourismApiIntegration}"
+
+  ChatRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TourismHttpApi
+      RouteKey: "POST /v1/chat"
+      Target: !Sub "integrations/${TourismApiIntegration}"
+
+  ImageIdentifyRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TourismHttpApi
+      RouteKey: "POST /v1/image-identify"
+      Target: !Sub "integrations/${TourismApiIntegration}"
+
+  VoiceRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TourismHttpApi
+      RouteKey: "POST /v1/voice"
+      Target: !Sub "integrations/${TourismApiIntegration}"
+
+  WhatsAppVerifyRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TourismHttpApi
+      RouteKey: "GET /v1/whatsapp/webhook"
+      Target: !Sub "integrations/${TourismApiIntegration}"
+
+  WhatsAppWebhookRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TourismHttpApi
+      RouteKey: "POST /v1/whatsapp/webhook"
+      Target: !Sub "integrations/${TourismApiIntegration}"
+
+  TelegramWebhookRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TourismHttpApi
+      RouteKey: "POST /v1/telegram/webhook"
+      Target: !Sub "integrations/${TourismApiIntegration}"
+
+  TourismApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref TourismHttpApi
+      StageName: "$default"
+      AutoDeploy: true
+
+  TourismApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref TourismApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${TourismHttpApi}/*"
+
+Outputs:
+  ApiEndpoint:
+    Description: Base URL for the HTTP API
+    Value: !GetAtt TourismHttpApi.ApiEndpoint
+  MediaBucketName:
+    Description: S3 bucket for place images, uploads, and Polly audio
+    Value: !Ref MediaBucket
+  QueriesTableName:
+    Description: DynamoDB table for user query history
+    Value: !Ref TourismQueriesTable
+  LambdaFunctionName:
+    Description: Deployed Lambda function name
+    Value: !Ref TourismApiFunction
+  LambdaRoleArn:
+    Description: Least-privilege IAM role ARN for Lambda
+    Value: !GetAtt TourismLambdaRole.Arn
